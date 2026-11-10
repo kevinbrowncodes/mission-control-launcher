@@ -8,7 +8,9 @@
 //  so its thumbnail is the name. On the current Space the card would also cover Mission
 //  Control's big view of its windows, so there it shows only while the pointer is up at the
 //  Spaces bar, where the thumbnails are. Outside Mission Control nothing shows, except a
-//  brief preview of the card right after naming.
+//  brief preview of the card right after naming: when Mission Control closes, a thumbnail
+//  is clicked or the Space changes, the cards go at once, so no name shows over the desktop the user
+//  lands on (Kevin, 2026-11-10; see `tick`).
 //
 //  macOS has no public API for naming Spaces or even identifying them, and the "Desktop 1"
 //  captions in the Spaces bar can't be changed without private APIs (Guideline 2.5.1).
@@ -42,6 +44,9 @@ final class SpaceLabelManager {
         observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            // A switch made inside Mission Control (a thumbnail clicked, ⌃→) is the user
+            // leaving for that Space: its card must not ride along. See `tick`.
+            self?.hideCards()
             // isOnActiveSpace settles a moment after the switch animation.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 guard let self else { return }
@@ -56,43 +61,85 @@ final class SpaceLabelManager {
 
     private var missionControlTimer: Timer?
     private var missionControlOpen = false
-    /// Whether the current Space's card is up (only while the pointer is at the Spaces bar).
-    private var activeCardShown = false
+    private var ticks = 0
+    private var pressMonitor: Any?
+    /// True from a press at the Spaces bar until its release.
+    private var pressedAtBar = false
+    /// Cards stay hidden until then: a moment past a press at the Spaces bar.
+    private var hiddenUntil = Date.distantPast
 
     /// The Spaces bar expands to thumbnails only while the pointer is near the top of the
     /// screen; it reaches about 11.5% of the height, menu bar included.
     private static let spacesBarFraction: CGFloat = 0.14
 
+    /// How often the timer fires. Mission Control closing is looked for at this pace, so a
+    /// card is gone within a frame or three of it; its opening every `closedEvery` ticks.
+    private static let tickInterval: TimeInterval = 0.05
+    private static let closedEvery = 4
+
+    /// How long cards stay hidden after a press at the Spaces bar is released, or after a
+    /// switch of Space. A click on a thumbnail has closed Mission Control by then (0.6 s on
+    /// the Mac Studio 2022); anything else (the + button, a thumbnail dragged to a new
+    /// place, ⌃→ with Mission Control left open) leaves it open and the names come back.
+    private static let hideHold: TimeInterval = 1.0
+
     /// macOS posts nothing when Mission Control opens, but while it's open the Dock owns a
     /// window at layer 20 covering the screen. Bounds and owner names in the public window
     /// list need no permission.
     private func startMissionControlWatch() {
-        missionControlTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            guard let self, self.enabled, self.markers.contains(where: { $0.hasName }) else { return }
-            let open = Self.missionControlIsOpen()
-            let active = self.markers.first { $0.isOnActiveSpace }
-            if open != self.missionControlOpen {
-                self.missionControlOpen = open
-                // Every other named Space shows its card while Mission Control is open: it is
-                // seen only in that Space's thumbnail. Cards fade gently either way.
-                for marker in self.markers where marker !== active {
-                    marker.setCardShown(open, animated: true)
-                }
-                if !open {
-                    self.activeCardShown = false
-                    active?.setCardShown(false, animated: true)
-                }
-            }
-            guard open, let active else { return }
-            // The current Space's card would also cover Mission Control's big view of its
-            // windows, so it shows only while the pointer is up at the Spaces bar, where the
-            // thumbnails are.
-            let atBar = Self.pointerIsAtSpacesBar()
-            if atBar != self.activeCardShown {
-                self.activeCardShown = atBar
-                active.setCardShown(atBar, animated: true)
-            }
+        missionControlTimer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
+            self?.tick()
         }
+        // A click on a thumbnail switches to that Space, and the card filling the thumbnail
+        // would arrive with it, the name over the desktop. So a press at the Spaces bar
+        // hides every card at once, before the release that does the switching. Mouse
+        // events of other apps need no permission (keys would).
+        pressMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            self?.pointerPressed(event)
+        }
+    }
+
+    /// RULE: a name card is on screen only while Mission Control is open (and for the
+    /// preview right after naming). It never shows over a desktop the user has arrived on,
+    /// so every way a card hides once Mission Control is closing is instant, never a fade.
+    private func tick() {
+        ticks += 1
+        guard enabled, markers.contains(where: { $0.hasName }) else { return }
+        if !missionControlOpen && ticks % Self.closedEvery != 0 { return }
+        let open = Self.missionControlIsOpen()
+        if open && !missionControlOpen { pressedAtBar = false }   // a release we never saw
+        missionControlOpen = open
+
+        let held = pressedAtBar || Date() < hiddenUntil
+        let active = markers.first { $0.isOnActiveSpace }
+        // The current Space's card would also cover Mission Control's big view of its
+        // windows, so it shows only while the pointer is up at the Spaces bar, where the
+        // thumbnails are. Every other named Space's card is seen only in its thumbnail.
+        let atBar = open && Self.pointerIsAtSpacesBar()
+        for marker in markers {
+            let wanted = open && !held && (marker !== active || atBar)
+            guard wanted != marker.cardShown else { continue }
+            // Inside Mission Control cards fade gently both ways. Once it is closing the
+            // user is landing on a desktop: the card goes at once.
+            marker.setCardShown(wanted, animated: open && !held)
+        }
+    }
+
+    private func pointerPressed(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            guard missionControlOpen, Self.pointerIsAtSpacesBar() else { return }
+            pressedAtBar = true
+            hideCards()
+        } else if pressedAtBar {
+            pressedAtBar = false
+            hideCards()
+        }
+    }
+
+    /// Hides every card at once and keeps them hidden for `hideHold`.
+    private func hideCards() {
+        hiddenUntil = Date().addingTimeInterval(Self.hideHold)
+        for marker in markers where marker.cardShown { marker.setCardShown(false) }
     }
 
     private static func pointerIsAtSpacesBar() -> Bool {
@@ -289,7 +336,7 @@ final class SpaceMarkerWindow: OverlayPanel {
     /// The full-screen name card, created on naming. Naming happens on the active Space, so
     /// the card lands on the same Space as this marker.
     private var card: SpaceCardWindow?
-    private var cardShown = false
+    private(set) var cardShown = false
     private var previewWork: DispatchWorkItem?
 
     init() {
